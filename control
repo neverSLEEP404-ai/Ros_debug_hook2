@@ -1,0 +1,8 @@
+Package: com.yourname.redirector
+Name: Redirector
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Custom network redirector
+Maintainer: Your Name
+Author: Your Name
+Section: Tweaks
