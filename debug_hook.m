@@ -13,7 +13,16 @@
 #import <string.h>
 #import "fishhook.h"
 
+// កំណត់ 0 ដើម្បីបិទ Hook ធ្ងន់ៗ (DIAG_006, DIAG_007, Python trace) សម្រាប់តេស្ត Scene Lifecycle
+// កំណត់ 1 ដើម្បីបើកការ Trace ទាំងអស់ឡើងវិញ
+#define ENABLE_HEAVY_TRACE 0
+
+#if ENABLE_HEAVY_TRACE
 static const char *const kDiagBuild = "DIAG_007_PLAYER_LOOKUP_TRACE";
+#else
+static const char *const kDiagBuild = "DIAG_008_RSA_ONLY_CONTROLLED_TEST";
+#endif
+
 static const uint8_t kExpectedClientUUID[16] = {
     0x43, 0x17, 0x78, 0x11, 0x76, 0x7c, 0x31, 0x59,
     0x82, 0x00, 0xee, 0xc0, 0x13, 0xa1, 0x13, 0x98
@@ -29,10 +38,6 @@ static const char *const kEmulatorPublicKeyPEM =
 
 static const uintptr_t kLoginHandlerOnLoginReplyRVA = 0x008a83f8;
 static const uintptr_t kPublicKeyCipherSetKeyRVA = 0x00927a20;
-static const uintptr_t kPythonDataTypeCreateFromStreamRVA = 0x008fa210;
-static const uintptr_t kDataDescriptionCreateFromStreamThunkRVA = 0x008dcbc4;
-static const uintptr_t kResolvePlayerHelperRVA = 0x00889548;
-static const uintptr_t kSetPlayerRVA = 0x0089a698;
 
 static const uint8_t kLoginReplyPrologue[] = {
     0xff, 0x83, 0x03, 0xd1, 0xfa, 0x67, 0x09, 0xa9,
@@ -42,6 +47,13 @@ static const uint8_t kPublicKeySetKeyPrologue[] = {
     0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9,
     0xf4, 0x4f, 0x02, 0xa9, 0xfd, 0x7b, 0x03, 0xa9
 };
+
+#if ENABLE_HEAVY_TRACE
+static const uintptr_t kPythonDataTypeCreateFromStreamRVA = 0x008fa210;
+static const uintptr_t kDataDescriptionCreateFromStreamThunkRVA = 0x008dcbc4;
+static const uintptr_t kResolvePlayerHelperRVA = 0x00889548;
+static const uintptr_t kSetPlayerRVA = 0x0089a698;
+
 static const uint8_t kPythonDataTypeCreateFromStreamPrologue[] = {
     0xff, 0x43, 0x01, 0xd1, 0xf6, 0x57, 0x02, 0xa9,
     0xf4, 0x4f, 0x03, 0xa9, 0xfd, 0x7b, 0x04, 0xa9
@@ -54,11 +66,12 @@ static const uint8_t kResolvePlayerHelperPrologue[] = {
     0xff, 0x83, 0x01, 0xd1, 0xf4, 0x4f, 0x04, 0xa9,
     0xfd, 0x7b, 0x05, 0xa9, 0xfd, 0x43, 0x01, 0x91
 };
+#endif
+
 enum { kArm64PatchSize = 16 };
 
 static os_unfair_lock gFileLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gRxLock = OS_UNFAIR_LOCK_INIT;
-static os_unfair_lock gPythonTraceLock = OS_UNFAIR_LOCK_INIT;
 static NSString *gDiagPath;
 static struct {
     size_t datagramLength;
@@ -72,6 +85,13 @@ static struct {
 static ssize_t (*gOriginalRecvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
 static void (*gOriginalOnLoginReply)(void *, void *);
 static BOOL (*gOriginalPublicKeySetKey)(void *, const void *);
+
+static void diagWrite(NSString *message);
+static NSString *hexBytes(const uint8_t *bytes, size_t length);
+static const struct mach_header_64 *findMainExecutableHeader(void);
+
+#if ENABLE_HEAVY_TRACE
+static os_unfair_lock gPythonTraceLock = OS_UNFAIR_LOCK_INIT;
 void *gOriginalPythonDataTypeCreateFromStream;
 void *gOriginalDataDescriptionCreateFromStreamThunk;
 void *gOriginalResolvePlayerHelper;
@@ -126,10 +146,6 @@ static DataDescriptionStreamOrigin gDataDescriptionOrigins[32];
 static _Atomic uint64_t gDataDescriptionSequence = 0;
 static _Atomic uint64_t gResolvePlayerSequence = 0;
 static _Atomic uint64_t gSetPlayerSequence = 0;
-
-static void diagWrite(NSString *message);
-static NSString *hexBytes(const uint8_t *bytes, size_t length);
-static const struct mach_header_64 *findMainExecutableHeader(void);
 
 uint64_t diagDataDescriptionDispatchBefore(uintptr_t descriptor, uintptr_t stream,
                                            uintptr_t outSlot, uintptr_t caller,
@@ -686,6 +702,23 @@ __attribute__((naked)) static void diagPythonCreateFromStream(void) {
         "ret\n");
 }
 
+static BOOL isPcIndependentPrologue(const struct mach_header_64 *header, uintptr_t rva) {
+    if (!header || (uintptr_t)header > UINTPTR_MAX - rva) return NO;
+    uint32_t insns[4] = {0};
+    if (!safeReadMemory((uintptr_t)header + rva, insns, sizeof(insns))) return NO;
+    for (size_t i = 0; i < 4; ++i) {
+        uint32_t op = insns[i];
+        if ((op & 0x1f000000u) == 0x10000000u) return NO; // adr / adrp
+        if ((op & 0x7c000000u) == 0x14000000u) return NO; // b / bl
+        if ((op & 0x7e000000u) == 0x34000000u) return NO; // cbz / cbnz
+        if ((op & 0x7e000000u) == 0x36000000u) return NO; // tbz / tbnz
+        if ((op & 0x3b000000u) == 0x18000000u) return NO; // ldr literal
+        if ((op & 0xff000010u) == 0x54000000u) return NO; // b.cond
+    }
+    return YES;
+}
+#endif // ENABLE_HEAVY_TRACE
+
 static void diagWrite(NSString *message) {
     @autoreleasepool {
         if (!gDiagPath) {
@@ -757,22 +790,6 @@ static BOOL hookPrologueMatches(const struct mach_header_64 *header,
         (uintptr_t)header > UINTPTR_MAX - rva) return NO;
     const uint8_t *target = (const uint8_t *)((uintptr_t)header + rva);
     return memcmp(target, expected, expectedLength) == 0;
-}
-
-static BOOL isPcIndependentPrologue(const struct mach_header_64 *header, uintptr_t rva) {
-    if (!header || (uintptr_t)header > UINTPTR_MAX - rva) return NO;
-    uint32_t insns[4] = {0};
-    if (!safeReadMemory((uintptr_t)header + rva, insns, sizeof(insns))) return NO;
-    for (size_t i = 0; i < 4; ++i) {
-        uint32_t op = insns[i];
-        if ((op & 0x1f000000u) == 0x10000000u) return NO; // adr / adrp
-        if ((op & 0x7c000000u) == 0x14000000u) return NO; // b / bl
-        if ((op & 0x7e000000u) == 0x34000000u) return NO; // cbz / cbnz
-        if ((op & 0x7e000000u) == 0x36000000u) return NO; // tbz / tbnz
-        if ((op & 0x3b000000u) == 0x18000000u) return NO; // ldr literal
-        if ((op & 0xff000010u) == 0x54000000u) return NO; // b.cond
-    }
-    return YES;
 }
 
 static void writeAbsoluteBranch(uint8_t out[kArm64PatchSize], uintptr_t destination) {
@@ -977,18 +994,6 @@ static BOOL installBinaryHooks(void) {
     BOOL publicKeySetMatches = hookPrologueMatches(
         header, kPublicKeyCipherSetKeyRVA,
         kPublicKeySetKeyPrologue, sizeof(kPublicKeySetKeyPrologue));
-    BOOL pythonCreateMatches = hookPrologueMatches(
-        header, kPythonDataTypeCreateFromStreamRVA,
-        kPythonDataTypeCreateFromStreamPrologue,
-        sizeof(kPythonDataTypeCreateFromStreamPrologue));
-    BOOL dataDispatchMatches = hookPrologueMatches(
-        header, kDataDescriptionCreateFromStreamThunkRVA,
-        kDataDescriptionCreateFromStreamThunkPrologue,
-        sizeof(kDataDescriptionCreateFromStreamThunkPrologue));
-    BOOL resolvePlayerMatches = hookPrologueMatches(
-        header, kResolvePlayerHelperRVA,
-        kResolvePlayerHelperPrologue,
-        sizeof(kResolvePlayerHelperPrologue));
 
     if (!uuidMatches) {
         diagWrite(@"LC_UUID differs; exact hook-site instruction signatures match, using validated RVA fallback");
@@ -1005,6 +1010,21 @@ static BOOL installBinaryHooks(void) {
             (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
             "PublicKeyCipher::setKey");
     }
+
+#if ENABLE_HEAVY_TRACE
+    BOOL pythonCreateMatches = hookPrologueMatches(
+        header, kPythonDataTypeCreateFromStreamRVA,
+        kPythonDataTypeCreateFromStreamPrologue,
+        sizeof(kPythonDataTypeCreateFromStreamPrologue));
+    BOOL dataDispatchMatches = hookPrologueMatches(
+        header, kDataDescriptionCreateFromStreamThunkRVA,
+        kDataDescriptionCreateFromStreamThunkPrologue,
+        sizeof(kDataDescriptionCreateFromStreamThunkPrologue));
+    BOOL resolvePlayerMatches = hookPrologueMatches(
+        header, kResolvePlayerHelperRVA,
+        kResolvePlayerHelperPrologue,
+        sizeof(kResolvePlayerHelperPrologue));
+
     if (pythonCreateMatches) {
         gOriginalPythonDataTypeCreateFromStream = installArm64InlineHook(
             (void *)(imageBase + kPythonDataTypeCreateFromStreamRVA),
@@ -1043,6 +1063,10 @@ static BOOL installBinaryHooks(void) {
         gOriginalPythonDataTypeCreateFromStream ||
         gOriginalDataDescriptionCreateFromStreamThunk ||
         gOriginalResolvePlayerHelper || gOriginalSetPlayer;
+#else
+    diagWrite(@"Heavy trace hooks (Python, DIAG_006, DIAG_007) disabled for controlled test");
+    return gOriginalOnLoginReply || gOriginalPublicKeySetKey;
+#endif
 }
 
 __attribute__((constructor))
