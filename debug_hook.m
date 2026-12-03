@@ -1,3 +1,4 @@
+cd /var/mobile/Ros_debug_hook2 && cat << 'EOF' > debug_hook.m
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -7,48 +8,36 @@
 #import <mach-o/loader.h>
 #import <os/lock.h>
 #import <sys/socket.h>
-#import <sys/mman.h>
 #import <arpa/inet.h>
 #import <stdatomic.h>
 #import <stdint.h>
 #import <string.h>
 #import "fishhook.h"
 
-// DIAG_002 validates the code at every hook site. Sideloading may rewrite
-// LC_UUID, so UUID is informational; these instruction signatures are the
-// required build guard before any internal RVA hook is installed.
-static const char *const kDiagBuild = "DIAG_006_DATADESC_PROPERTY_TRACE";
+static const char *const kDiagBuild = "DIAG_007_PLAYER_LOOKUP_TRACE";
 static const uint8_t kExpectedClientUUID[16] = {
     0x43, 0x17, 0x78, 0x11, 0x76, 0x7c, 0x31, 0x59,
     0x82, 0x00, 0xee, 0xc0, 0x13, 0xa1, 0x13, 0x98
 };
 
+static const char *const kEmulatorPublicKeyPEM =
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDL+CkxaJcxOPVby8ik34WJT7P1\n"
+    "+nYZvTIddJQiK+TXVwQIA+6BNroaQ13p+334+jeKAHOUUngK0OLBto3UUzmCDLhZ\n"
+    "Egw9zb8bunLZQ4/4W9sW9BcMiFYtg5bqV+xJXTPFzOiES2nVzlrddE4uEJtCgPs4\n"
+    "gW6bz2Rxz/49lETOewIDAQAB\n"
+    "-----END PUBLIC KEY-----";
+
 static const uintptr_t kLoginHandlerOnLoginReplyRVA = 0x008a83f8;
-static const uintptr_t kEncryptionFilterInitKeyStringRVA = 0x0091c2e0;
-static const uintptr_t kEncryptionFilterInitKeyRawRVA = 0x0091c448;
-// PublicKeyCipher::setKey(const std::string &) in the matching 2022 client.
 static const uintptr_t kPublicKeyCipherSetKeyRVA = 0x00927a20;
-// Verified from the PythonDataType RTTI/vtable in this Mach-O. The vtable
-// slot resolves to __TEXT,__text RVA 0x008fa210; x0=this, x1=MemoryIStream&,
-// and x8 is the indirect result slot (not x2).
 static const uintptr_t kPythonDataTypeCreateFromStreamRVA = 0x008fa210;
-// DataDescription dispatch thunk. It loads DataType* from the row at +0x18,
-// then dispatches through DataType vtable slot +0x58 (createFromStream).
 static const uintptr_t kDataDescriptionCreateFromStreamThunkRVA = 0x008dcbc4;
+static const uintptr_t kResolvePlayerHelperRVA = 0x00889548;
+static const uintptr_t kSetPlayerRVA = 0x0089a698;
+
 static const uint8_t kLoginReplyPrologue[] = {
     0xff, 0x83, 0x03, 0xd1, 0xfa, 0x67, 0x09, 0xa9,
     0xf8, 0x5f, 0x0a, 0xa9, 0xf6, 0x57, 0x0b, 0xa9
-};
-static const uint8_t kInitKeyStringPrologue[] = {
-    0xff, 0x43, 0x01, 0xd1, 0xf8, 0x5f, 0x01, 0xa9,
-    0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9,
-    0xfd, 0x7b, 0x04, 0xa9, 0xfd, 0x03, 0x01, 0x91
-};
-static const uint8_t kInitKeyRawPrologue[] = {
-    0xff, 0x43, 0x01, 0xd1, 0xf8, 0x5f, 0x01, 0xa9,
-    0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9,
-    0xfd, 0x7b, 0x04, 0xa9, 0xfd, 0x03, 0x01, 0x91,
-    0x1f, 0x08, 0x00, 0xb9
 };
 static const uint8_t kPublicKeySetKeyPrologue[] = {
     0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9,
@@ -62,7 +51,11 @@ static const uint8_t kDataDescriptionCreateFromStreamThunkPrologue[] = {
     0x00, 0x0c, 0x40, 0xf9, 0x09, 0x00, 0x40, 0xf9,
     0x23, 0x2d, 0x40, 0xf9, 0x60, 0x00, 0x1f, 0xd6
 };
-static const size_t kArm64PatchSize = 16;
+static const uint8_t kResolvePlayerHelperPrologue[] = {
+    0xff, 0x83, 0x01, 0xd1, 0xf4, 0x4f, 0x04, 0xa9,
+    0xfd, 0x7b, 0x05, 0xa9, 0xfd, 0x43, 0x01, 0x91
+};
+enum { kArm64PatchSize = 16 };
 
 static os_unfair_lock gFileLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gRxLock = OS_UNFAIR_LOCK_INIT;
@@ -79,11 +72,11 @@ static struct {
 
 static ssize_t (*gOriginalRecvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
 static void (*gOriginalOnLoginReply)(void *, void *);
-static void (*gOriginalInitKeyString)(void *, const void *);
-static void (*gOriginalInitKeyRaw)(void *, uint32_t, const void *);
 static BOOL (*gOriginalPublicKeySetKey)(void *, const void *);
 void *gOriginalPythonDataTypeCreateFromStream;
 void *gOriginalDataDescriptionCreateFromStreamThunk;
+void *gOriginalResolvePlayerHelper;
+void *gOriginalSetPlayer;
 
 typedef struct {
     uint64_t sequence;
@@ -132,26 +125,193 @@ typedef struct {
 static DataDescriptionTraceEntry gDataDescriptionTrace[256];
 static DataDescriptionStreamOrigin gDataDescriptionOrigins[32];
 static _Atomic uint64_t gDataDescriptionSequence = 0;
+static _Atomic uint64_t gResolvePlayerSequence = 0;
+static _Atomic uint64_t gSetPlayerSequence = 0;
 
 static void diagWrite(NSString *message);
 static NSString *hexBytes(const uint8_t *bytes, size_t length);
 static const struct mach_header_64 *findMainExecutableHeader(void);
 
-static uint64_t diagDataDescriptionDispatchBefore(uintptr_t descriptor, uintptr_t stream,
-                                               uintptr_t outSlot, uintptr_t caller,
-                                               uintptr_t x22, uintptr_t x23,
-                                               uintptr_t x25);
-static void diagDataDescriptionDispatchAfter(uintptr_t descriptor, uintptr_t stream,
-                                              uintptr_t caller, uintptr_t return0,
-                                              uintptr_t return1, uint64_t sequence);
+uint64_t diagDataDescriptionDispatchBefore(uintptr_t descriptor, uintptr_t stream,
+                                           uintptr_t outSlot, uintptr_t caller,
+                                           uintptr_t x22, uintptr_t x23,
+                                           uintptr_t x25);
+void diagDataDescriptionDispatchAfter(uintptr_t descriptor, uintptr_t stream,
+                                      uintptr_t caller, uintptr_t return0,
+                                      uintptr_t return1, uint64_t sequence);
+void diagResolvePlayerHelperBefore(uintptr_t self, uintptr_t arg1,
+                                   uintptr_t x8Out, uintptr_t caller);
+void diagResolvePlayerHelperAfter(uintptr_t self, uintptr_t ret0,
+                                  uintptr_t ret1, uintptr_t caller);
+void diagSetPlayerBefore(uintptr_t self, uintptr_t candidate,
+                         uintptr_t arg2, uintptr_t caller);
+void diagSetPlayerAfter(uintptr_t self, uintptr_t candidate,
+                        uintptr_t ret0, uintptr_t caller);
 
 static BOOL safeReadMemory(uintptr_t address, void *destination, size_t length) {
     if (!address || !destination || !length) return NO;
-    mach_vm_size_t copied = 0;
-    kern_return_t result = mach_vm_read_overwrite(
-        mach_task_self(), (mach_vm_address_t)address, (mach_vm_size_t)length,
-        (mach_vm_address_t)(uintptr_t)destination, &copied);
+    vm_size_t copied = 0;
+    kern_return_t result = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)address, (vm_size_t)length,
+        (vm_address_t)(uintptr_t)destination, &copied);
     return result == KERN_SUCCESS && copied == length;
+}
+
+static uintptr_t readVtableRVA(uintptr_t object, uintptr_t base) {
+    if (!object || !base) return 0;
+    uintptr_t vtable = 0;
+    if (!safeReadMemory(object, &vtable, sizeof(vtable)) || vtable < base) return 0;
+    return vtable - base;
+}
+
+void diagResolvePlayerHelperBefore(uintptr_t self, uintptr_t arg1,
+                                   uintptr_t x8Out, uintptr_t caller) {
+    uint64_t seq = atomic_fetch_add_explicit(&gResolvePlayerSequence, 1, memory_order_relaxed) + 1;
+    const struct mach_header_64 *header = findMainExecutableHeader();
+    uintptr_t base = (uintptr_t)header;
+    uintptr_t callerRVA = base && caller >= base ? caller - base : 0;
+    uintptr_t vtableRVA = readVtableRVA(self, base);
+    uintptr_t container200 = 0;
+    uintptr_t cache228 = 0;
+    BOOL ok200 = self && safeReadMemory(self + 0x200, &container200, sizeof(container200));
+    BOOL ok228 = self && safeReadMemory(self + 0x228, &cache228, sizeof(cache228));
+    uintptr_t containerVtable = ok200 ? readVtableRVA(container200, base) : 0;
+    diagWrite([NSString stringWithFormat:
+        @"DIAG_007 resolvePlayer #%llu before caller_rva=0x%lx this=0x%lx this_vtable_rva=0x%lx container_200=0x%lx(ok=%d,vtable=0x%lx) cache_228=0x%lx(ok=%d) arg1=0x%lx x8=0x%lx",
+        (unsigned long long)seq, (unsigned long)callerRVA,
+        (unsigned long)self, (unsigned long)vtableRVA,
+        (unsigned long)container200, ok200 ? 1 : 0, (unsigned long)containerVtable,
+        (unsigned long)cache228, ok228 ? 1 : 0,
+        (unsigned long)arg1, (unsigned long)x8Out]);
+}
+
+void diagResolvePlayerHelperAfter(uintptr_t self, uintptr_t ret0,
+                                  uintptr_t ret1, uintptr_t caller) {
+    const struct mach_header_64 *header = findMainExecutableHeader();
+    uintptr_t base = (uintptr_t)header;
+    uintptr_t callerRVA = base && caller >= base ? caller - base : 0;
+    uintptr_t cache228After = 0;
+    BOOL ok228 = self && safeReadMemory(self + 0x228, &cache228After, sizeof(cache228After));
+    uintptr_t retVtable = readVtableRVA(ret0, base);
+    diagWrite([NSString stringWithFormat:
+        @"DIAG_007 resolvePlayer after caller_rva=0x%lx this=0x%lx return_x0=0x%lx(vtable=0x%lx) return_x1=0x%lx cache_228_after=0x%lx(ok=%d)",
+        (unsigned long)callerRVA, (unsigned long)self,
+        (unsigned long)ret0, (unsigned long)retVtable,
+        (unsigned long)ret1, (unsigned long)cache228After, ok228 ? 1 : 0]);
+}
+
+void diagSetPlayerBefore(uintptr_t self, uintptr_t candidate,
+                         uintptr_t arg2, uintptr_t caller) {
+    uint64_t seq = atomic_fetch_add_explicit(&gSetPlayerSequence, 1, memory_order_relaxed) + 1;
+    const struct mach_header_64 *header = findMainExecutableHeader();
+    uintptr_t base = (uintptr_t)header;
+    uintptr_t callerRVA = base && caller >= base ? caller - base : 0;
+    uintptr_t selfVtable = readVtableRVA(self, base);
+    uintptr_t candVtable = readVtableRVA(candidate, base);
+    uintptr_t helperObj10 = 0;
+    BOOL ok10 = candidate && safeReadMemory(candidate + 0x10, &helperObj10, sizeof(helperObj10));
+    uintptr_t helperVtable = ok10 ? readVtableRVA(helperObj10, base) : 0;
+    uintptr_t container200 = 0;
+    uintptr_t cache228 = 0;
+    if (ok10 && helperObj10) {
+        safeReadMemory(helperObj10 + 0x200, &container200, sizeof(container200));
+        safeReadMemory(helperObj10 + 0x228, &cache228, sizeof(cache228));
+    }
+    diagWrite([NSString stringWithFormat:
+        @"DIAG_007 Player::setPlayer #%llu before caller_rva=0x%lx this=0x%lx(vtable=0x%lx) candidate_x1=0x%lx(vtable=0x%lx) entity_plus_10=0x%lx(ok=%d,vtable=0x%lx) container_200=0x%lx cache_228=0x%lx arg2=0x%lx",
+        (unsigned long long)seq, (unsigned long)callerRVA,
+        (unsigned long)self, (unsigned long)selfVtable,
+        (unsigned long)candidate, (unsigned long)candVtable,
+        (unsigned long)helperObj10, ok10 ? 1 : 0, (unsigned long)helperVtable,
+        (unsigned long)container200, (unsigned long)cache228,
+        (unsigned long)arg2]);
+}
+
+void diagSetPlayerAfter(uintptr_t self, uintptr_t candidate,
+                        uintptr_t ret0, uintptr_t caller) {
+    const struct mach_header_64 *header = findMainExecutableHeader();
+    uintptr_t base = (uintptr_t)header;
+    uintptr_t callerRVA = base && caller >= base ? caller - base : 0;
+    uintptr_t helperObj10 = 0;
+    uintptr_t cache228After = 0;
+    if (candidate && safeReadMemory(candidate + 0x10, &helperObj10, sizeof(helperObj10)) && helperObj10) {
+        safeReadMemory(helperObj10 + 0x228, &cache228After, sizeof(cache228After));
+    }
+    diagWrite([NSString stringWithFormat:
+        @"DIAG_007 Player::setPlayer after caller_rva=0x%lx this=0x%lx candidate_x1=0x%lx return_x0=0x%lx entity_plus_10=0x%lx cache_228_after=0x%lx",
+        (unsigned long)callerRVA, (unsigned long)self,
+        (unsigned long)candidate, (unsigned long)ret0,
+        (unsigned long)helperObj10, (unsigned long)cache228After]);
+}
+
+__attribute__((used, noinline, naked)) static void diagResolvePlayerHelperThunk(void) {
+    __asm__ volatile(
+        "sub sp, sp, #0x90\n"
+        "stp x0, x1, [sp, #0x00]\n"
+        "stp x2, x3, [sp, #0x10]\n"
+        "stp x4, x5, [sp, #0x20]\n"
+        "stp x6, x7, [sp, #0x30]\n"
+        "str x8, [sp, #0x40]\n"
+        "stp x29, x30, [sp, #0x50]\n"
+        "add x29, sp, #0x50\n"
+        "ldr x0, [sp, #0x00]\n"
+        "ldr x1, [sp, #0x08]\n"
+        "ldr x2, [sp, #0x40]\n"
+        "ldr x3, [sp, #0x58]\n"
+        "bl _diagResolvePlayerHelperBefore\n"
+        "ldp x0, x1, [sp, #0x00]\n"
+        "ldp x2, x3, [sp, #0x10]\n"
+        "ldp x4, x5, [sp, #0x20]\n"
+        "ldp x6, x7, [sp, #0x30]\n"
+        "ldr x8, [sp, #0x40]\n"
+        "adrp x16, _gOriginalResolvePlayerHelper@PAGE\n"
+        "ldr x16, [x16, _gOriginalResolvePlayerHelper@PAGEOFF]\n"
+        "blr x16\n"
+        "stp x0, x1, [sp, #0x60]\n"
+        "ldr x0, [sp, #0x00]\n"
+        "ldr x1, [sp, #0x60]\n"
+        "ldr x2, [sp, #0x68]\n"
+        "ldr x3, [sp, #0x58]\n"
+        "bl _diagResolvePlayerHelperAfter\n"
+        "ldp x0, x1, [sp, #0x60]\n"
+        "ldp x29, x30, [sp, #0x50]\n"
+        "add sp, sp, #0x90\n"
+        "ret\n");
+}
+
+__attribute__((used, noinline, naked)) static void diagSetPlayerThunk(void) {
+    __asm__ volatile(
+        "sub sp, sp, #0x90\n"
+        "stp x0, x1, [sp, #0x00]\n"
+        "stp x2, x3, [sp, #0x10]\n"
+        "stp x4, x5, [sp, #0x20]\n"
+        "stp x6, x7, [sp, #0x30]\n"
+        "str x8, [sp, #0x40]\n"
+        "stp x29, x30, [sp, #0x50]\n"
+        "add x29, sp, #0x50\n"
+        "ldr x0, [sp, #0x00]\n"
+        "ldr x1, [sp, #0x08]\n"
+        "ldr x2, [sp, #0x10]\n"
+        "ldr x3, [sp, #0x58]\n"
+        "bl _diagSetPlayerBefore\n"
+        "ldp x0, x1, [sp, #0x00]\n"
+        "ldp x2, x3, [sp, #0x10]\n"
+        "ldp x4, x5, [sp, #0x20]\n"
+        "ldp x6, x7, [sp, #0x30]\n"
+        "ldr x8, [sp, #0x40]\n"
+        "adrp x16, _gOriginalSetPlayer@PAGE\n"
+        "ldr x16, [x16, _gOriginalSetPlayer@PAGEOFF]\n"
+        "blr x16\n"
+        "stp x0, x1, [sp, #0x60]\n"
+        "ldr x0, [sp, #0x00]\n"
+        "ldr x1, [sp, #0x08]\n"
+        "ldr x2, [sp, #0x60]\n"
+        "ldr x3, [sp, #0x58]\n"
+        "bl _diagSetPlayerAfter\n"
+        "ldp x0, x1, [sp, #0x60]\n"
+        "ldp x29, x30, [sp, #0x50]\n"
+        "add sp, sp, #0x90\n"
+        "ret\n");
 }
 
 static BOOL readPythonStreamState(uintptr_t stream, uintptr_t *cursor,
@@ -175,9 +335,6 @@ static void readDataDescriptionString(uintptr_t descriptor, char *destination,
     destination[0] = '\0';
     if (!descriptor) return;
 
-    // The inspected property row starts with libc++ std::string (24 bytes).
-    // Its discriminator/short length is byte +0x17; long strings store
-    // {capacity, size, data} at +0x00/+0x08/+0x10.
     int8_t marker = 0;
     if (!safeReadMemory(descriptor + 0x17, &marker, sizeof(marker))) return;
     uintptr_t source = descriptor;
@@ -237,13 +394,13 @@ static uint64_t dataDescriptionRelativeOffset(uintptr_t stream, uintptr_t cursor
     return 0;
 }
 
-static uint64_t diagDataDescriptionDispatchBefore(uintptr_t descriptor, uintptr_t stream,
-                                               uintptr_t outSlot, uintptr_t caller,
-                                               uintptr_t x22, uintptr_t x23,
-                                               uintptr_t x25) {
+uint64_t diagDataDescriptionDispatchBefore(uintptr_t descriptor, uintptr_t stream,
+                                           uintptr_t outSlot, uintptr_t caller,
+                                           uintptr_t x22, uintptr_t x23,
+                                           uintptr_t x25) {
     DataDescriptionTraceEntry entry = {0};
     entry.sequence = atomic_fetch_add_explicit(&gDataDescriptionSequence, 1,
-                                                memory_order_relaxed) + 1;
+                                               memory_order_relaxed) + 1;
     entry.descriptor = descriptor;
     entry.stream = stream;
     entry.caller = caller;
@@ -304,9 +461,9 @@ static uint64_t diagDataDescriptionDispatchBefore(uintptr_t descriptor, uintptr_
     return entry.sequence;
 }
 
-static void diagDataDescriptionDispatchAfter(uintptr_t descriptor, uintptr_t stream,
-                                              uintptr_t caller, uintptr_t return0,
-                                              uintptr_t return1, uint64_t sequence) {
+void diagDataDescriptionDispatchAfter(uintptr_t descriptor, uintptr_t stream,
+                                      uintptr_t caller, uintptr_t return0,
+                                      uintptr_t return1, uint64_t sequence) {
     DataDescriptionTraceEntry entry = {0};
     os_unfair_lock_lock(&gPythonTraceLock);
     entry = gDataDescriptionTrace[sequence %
@@ -335,9 +492,6 @@ static void diagDataDescriptionDispatchAfter(uintptr_t descriptor, uintptr_t str
         (unsigned long)return0, (unsigned long)return1]);
 }
 
-// Hook the common DataDescription -> DataType virtual dispatch, not just the
-// Python subclass. Preserve x8 (the hidden result pointer) and all callee-saved
-// registers; x22/x23/x25 are loop ordinals at the statically verified readers.
 __attribute__((used, noinline, naked)) static void diagDataDescriptionCreateFromStreamThunk(void) {
     __asm__ volatile(
         "sub sp, sp, #0x100\n"
@@ -361,8 +515,8 @@ __attribute__((used, noinline, naked)) static void diagDataDescriptionCreateFrom
         "ldr x2, [sp, #0x40]\n"
         "ldr x3, [sp, #0xa0]\n"
         "ldr x4, [sp, #0x60]\n"
-        "ldr x5, [sp, #0x70]\n"
-        "ldr x6, [sp, #0x80]\n"
+        "ldr x5, [sp, #0x68]\n"
+        "ldr x6, [sp, #0x78]\n"
         "bl _diagDataDescriptionDispatchBefore\n"
         "str x0, [sp, #0xa8]\n"
         "ldp x0, x1, [sp, #0x00]\n"
@@ -452,7 +606,6 @@ static NSString *pythonObjectTypeName(uintptr_t object) {
     if (!object || !safeReadMemory(object + sizeof(uintptr_t), &typeObject, sizeof(typeObject)) || !typeObject) {
         return @"null-or-unreadable";
     }
-    // CPython 2.x PyTypeObject::tp_name follows the 24-byte type header.
     uintptr_t nameAddress = 0;
     if (!safeReadMemory(typeObject + 24, &nameAddress, sizeof(nameAddress)) || !nameAddress) {
         return @"non-null-type-name-unreadable";
@@ -496,8 +649,6 @@ static void diagPythonAfter(uintptr_t self, uintptr_t stream, uintptr_t outSlot,
         typeName, failedUnpickle ? @"FailedUnpickle" : (typeReadable ? @"valid-PyObject" : (resultObject ? @"non-null-type-unverified" : @"null-PyObject"))]);
 }
 
-// Preserve x8: this method returns its C++ result through the ARM64 indirect
-// result register. The first 16 target bytes are verified PC-independent ops.
 __attribute__((naked)) static void diagPythonCreateFromStream(void) {
     __asm__ volatile(
         "sub sp, sp, #0x70\n"
@@ -571,13 +722,6 @@ static NSString *hexBytes(const uint8_t *bytes, size_t length) {
     return out;
 }
 
-static NSString *keyFingerprint(const void *key, uint32_t length) {
-    if (!key || length < 4 || length > 56) return @"unavailable";
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};
-    if (!CC_SHA256(key, (CC_LONG)length, digest)) return @"sha256-failed";
-    return hexBytes(digest, 6); // Same 12-hex-character prefix used by LoginApp.
-}
-
 static const struct mach_header_64 *findMainExecutableHeader(void) {
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t index = 0; index < imageCount; ++index) {
@@ -616,8 +760,23 @@ static BOOL hookPrologueMatches(const struct mach_header_64 *header,
     return memcmp(target, expected, expectedLength) == 0;
 }
 
+static BOOL isPcIndependentPrologue(const struct mach_header_64 *header, uintptr_t rva) {
+    if (!header || (uintptr_t)header > UINTPTR_MAX - rva) return NO;
+    uint32_t insns[4] = {0};
+    if (!safeReadMemory((uintptr_t)header + rva, insns, sizeof(insns))) return NO;
+    for (size_t i = 0; i < 4; ++i) {
+        uint32_t op = insns[i];
+        if ((op & 0x1f000000u) == 0x10000000u) return NO; // adr / adrp
+        if ((op & 0x7c000000u) == 0x14000000u) return NO; // b / bl
+        if ((op & 0x7e000000u) == 0x34000000u) return NO; // cbz / cbnz
+        if ((op & 0x7e000000u) == 0x36000000u) return NO; // tbz / tbnz
+        if ((op & 0x3b000000u) == 0x18000000u) return NO; // ldr literal
+        if ((op & 0xff000010u) == 0x54000000u) return NO; // b.cond
+    }
+    return YES;
+}
+
 static void writeAbsoluteBranch(uint8_t out[kArm64PatchSize], uintptr_t destination) {
-    // ldr x17, #8 ; br x17 ; .quad destination
     const uint32_t ldrX17Literal = 0x58000051;
     const uint32_t brX17 = 0xd61f0220;
     memcpy(out, &ldrX17Literal, sizeof(ldrX17Literal));
@@ -713,83 +872,54 @@ static ssize_t diagRecvfrom(int fd, void *buffer, size_t length, int flags,
 
 static void diagOnLoginReply(void *self, void *stream) {
     @autoreleasepool {
-    if (gOriginalOnLoginReply) gOriginalOnLoginReply(self, stream);
+        if (gOriginalOnLoginReply) gOriginalOnLoginReply(self, stream);
 
-    uint8_t status = 0xff;
-    uint8_t addressPrefix[8] = {0};
-    if (self) {
-        const uint8_t *object = (const uint8_t *)self;
-        memcpy(&status, object + 0x65, sizeof(status));
-        // The disassembly copies 0x14 reply-record bytes to this+0x50.
-        // Log only bytes 0..7 (family/port/address candidate); bytes at 8+
-        // can overlap the protocol session key and are intentionally omitted.
-        memcpy(addressPrefix, object + 0x50, sizeof(addressPrefix));
-    }
-
-    struct {
-        size_t datagramLength;
-        size_t mercuryPayloadLength;
-        uint32_t replyID;
-        uint8_t wireStatus;
-        CFAbsoluteTime receivedAt;
-        BOOL valid;
-    } rx;
-    os_unfair_lock_lock(&gRxLock);
-    rx.datagramLength = gLastLoginReply.datagramLength;
-    rx.mercuryPayloadLength = gLastLoginReply.mercuryPayloadLength;
-    rx.replyID = gLastLoginReply.replyID;
-    rx.wireStatus = gLastLoginReply.status;
-    rx.receivedAt = gLastLoginReply.receivedAt;
-    rx.valid = gLastLoginReply.valid;
-    gLastLoginReply.valid = NO;
-    os_unfair_lock_unlock(&gRxLock);
-
-    uint16_t port = (uint16_t)(((uint16_t)addressPrefix[4] << 8) | addressPrefix[5]);
-    char parsedIP[INET_ADDRSTRLEN] = "unavailable";
-    inet_ntop(AF_INET, addressPrefix, parsedIP, sizeof(parsedIP));
-    double ageMs = rx.valid ? (CFAbsoluteTimeGetCurrent() - rx.receivedAt) * 1000.0 : -1.0;
-    diagWrite([NSString stringWithFormat:
-        @"LoginHandler::onLoginReply parsed_status=0x%02x wire_status=0x%02x udp_len=%zu mercury_payload_len=%zu replyID=0x%08x address_bytes=%@ ip=%s port_be=%u reserved=%02x%02x rx_age_ms=%.1f",
-        status, rx.valid ? rx.wireStatus : 0xff,
-        rx.valid ? rx.datagramLength : 0,
-        rx.valid ? rx.mercuryPayloadLength : 0,
-        rx.valid ? rx.replyID : 0,
-        hexBytes(addressPrefix, sizeof(addressPrefix)), parsedIP, port,
-        addressPrefix[6], addressPrefix[7], ageMs]);
-    }
-}
-
-static void diagInitKeyRaw(void *self, uint32_t keyLength, const void *key) {
-    @autoreleasepool {
-    NSString *fingerprint = keyFingerprint(key, keyLength);
-    diagWrite([NSString stringWithFormat:@"EncryptionFilter::initKey kind=raw length=%u sha256=%@",
-               keyLength, fingerprint]);
-    if (gOriginalInitKeyRaw) gOriginalInitKeyRaw(self, keyLength, key);
-    }
-}
-
-static void diagInitKeyString(void *self, const void *stringObject) {
-    @autoreleasepool {
-    const uint8_t *object = (const uint8_t *)stringObject;
-    uint32_t keyLength = 0;
-    const void *key = NULL;
-    if (object) {
-        int8_t marker = 0;
-        memcpy(&marker, object + 0x17, sizeof(marker));
-        if (marker < 0) {
-            memcpy(&keyLength, object + 8, sizeof(keyLength));
-            memcpy(&key, object + 0x10, sizeof(key));
-        } else {
-            keyLength = (uint8_t)marker;
-            key = object;
+        uint8_t status = 0xff;
+        uint8_t addressPrefix[8] = {0};
+        if (self) {
+            const uint8_t *object = (const uint8_t *)self;
+            memcpy(&status, object + 0x65, sizeof(status));
+            memcpy(addressPrefix, object + 0x50, sizeof(addressPrefix));
         }
-    }
-    NSString *fingerprint = keyFingerprint(key, keyLength);
-    diagWrite([NSString stringWithFormat:@"EncryptionFilter::initKey kind=string length=%u sha256=%@",
-               keyLength, fingerprint]);
-    if (gOriginalInitKeyString) gOriginalInitKeyString(self, stringObject);
+
+        struct {
+            size_t datagramLength;
+            size_t mercuryPayloadLength;
+            uint32_t replyID;
+            uint8_t wireStatus;
+            CFAbsoluteTime receivedAt;
+            BOOL valid;
+        } rx;
+        os_unfair_lock_lock(&gRxLock);
+        rx.datagramLength = gLastLoginReply.datagramLength;
+        rx.mercuryPayloadLength = gLastLoginReply.mercuryPayloadLength;
+        rx.replyID = gLastLoginReply.replyID;
+        rx.wireStatus = gLastLoginReply.status;
+        rx.receivedAt = gLastLoginReply.receivedAt;
+        rx.valid = gLastLoginReply.valid;
+        gLastLoginReply.valid = NO;
+        os_unfair_lock_unlock(&gRxLock);
+
+        uint16_t port = (uint16_t)(((uint16_t)addressPrefix[4] << 8) | addressPrefix[5]);
+        char parsedIP[INET_ADDRSTRLEN] = "unavailable";
+        inet_ntop(AF_INET, addressPrefix, parsedIP, sizeof(parsedIP));
+        double ageMs = rx.valid ? (CFAbsoluteTimeGetCurrent() - rx.receivedAt) * 1000.0 : -1.0;
+        diagWrite([NSString stringWithFormat:
+            @"LoginHandler::onLoginReply parsed_status=0x%02x wire_status=0x%02x udp_len=%zu mercury_payload_len=%zu replyID=0x%08x address_bytes=%@ ip=%s port_be=%u reserved=%02x%02x rx_age_ms=%.1f",
+            status, rx.valid ? rx.wireStatus : 0xff,
+            rx.valid ? rx.datagramLength : 0,
+            rx.valid ? rx.mercuryPayloadLength : 0,
+            rx.valid ? rx.replyID : 0,
+            hexBytes(addressPrefix, sizeof(addressPrefix)), parsedIP, port,
+            addressPrefix[6], addressPrefix[7], ageMs]);
     }
 }
+
+typedef struct {
+    const char *data;
+    size_t size;
+    size_t cap;
+} FakeStdString;
 
 static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
     @autoreleasepool {
@@ -800,8 +930,6 @@ static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
             int8_t marker = 0;
             memcpy(&marker, object + 0x17, sizeof(marker));
             if (marker < 0) {
-                // The inspected ARM64 setKey body loads the long-string data
-                // pointer from object[0] and its byte length from object[8].
                 memcpy(&keyBytes, object, sizeof(keyBytes));
                 memcpy(&keyLength, object + 8, sizeof(keyLength));
             } else {
@@ -810,22 +938,28 @@ static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
             }
         }
 
-        if (keyBytes && keyLength > 0 && keyLength <= 1024) {
+        size_t overrideLen = strlen(kEmulatorPublicKeyPEM);
+        if (keyBytes && keyLength > 100 && overrideLen > 100) {
+            FakeStdString fake = {
+                .data = kEmulatorPublicKeyPEM,
+                .size = overrideLen,
+                .cap = (overrideLen + 1) | ((size_t)1 << (sizeof(size_t) * 8 - 1))
+            };
             uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};
-            CC_SHA256(keyBytes, (CC_LONG)keyLength, digest);
+            CC_SHA256(kEmulatorPublicKeyPEM, (CC_LONG)overrideLen, digest);
+            BOOL result = gOriginalPublicKeySetKey
+                ? gOriginalPublicKeySetKey(self, &fake) : NO;
             diagWrite([NSString stringWithFormat:
-                @"PublicKeyCipher::setKey input length=%zu sha256=%@ bytes_hex=%@",
-                keyLength, hexBytes(digest, sizeof(digest)), hexBytes(keyBytes, keyLength)]);
-        } else {
-            diagWrite([NSString stringWithFormat:
-                @"PublicKeyCipher::setKey input unavailable length=%zu object_prefix=%@",
-                keyLength, object ? hexBytes(object, 24) : @"null"]);
+                @"PublicKeyCipher::setKey OVERRIDE length=%zu sha256=%@ result=%d",
+                overrideLen, hexBytes(digest, sizeof(digest)), result ? 1 : 0]);
+            return result;
         }
 
         BOOL result = gOriginalPublicKeySetKey
             ? gOriginalPublicKeySetKey(self, stringObject) : NO;
         diagWrite([NSString stringWithFormat:
-            @"PublicKeyCipher::setKey result=%d", result ? 1 : 0]);
+            @"PublicKeyCipher::setKey passthrough length=%zu result=%d",
+            keyLength, result ? 1 : 0]);
         return result;
     }
 }
@@ -841,12 +975,6 @@ static BOOL installBinaryHooks(void) {
     BOOL loginReplyMatches = hookPrologueMatches(
         header, kLoginHandlerOnLoginReplyRVA,
         kLoginReplyPrologue, sizeof(kLoginReplyPrologue));
-    BOOL initStringMatches = hookPrologueMatches(
-        header, kEncryptionFilterInitKeyStringRVA,
-        kInitKeyStringPrologue, sizeof(kInitKeyStringPrologue));
-    BOOL initRawMatches = hookPrologueMatches(
-        header, kEncryptionFilterInitKeyRawRVA,
-        kInitKeyRawPrologue, sizeof(kInitKeyRawPrologue));
     BOOL publicKeySetMatches = hookPrologueMatches(
         header, kPublicKeyCipherSetKeyRVA,
         kPublicKeySetKeyPrologue, sizeof(kPublicKeySetKeyPrologue));
@@ -858,48 +986,64 @@ static BOOL installBinaryHooks(void) {
         header, kDataDescriptionCreateFromStreamThunkRVA,
         kDataDescriptionCreateFromStreamThunkPrologue,
         sizeof(kDataDescriptionCreateFromStreamThunkPrologue));
-    if (!loginReplyMatches || !initStringMatches || !initRawMatches || !publicKeySetMatches) {
-        diagWrite([NSString stringWithFormat:
-            @"internal hooks skipped: code signature mismatch uuid_match=%d login_reply=%d init_string=%d init_raw=%d public_key_set=%d",
-            uuidMatches, loginReplyMatches, initStringMatches, initRawMatches, publicKeySetMatches]);
-        return NO;
-    }
+    BOOL resolvePlayerMatches = hookPrologueMatches(
+        header, kResolvePlayerHelperRVA,
+        kResolvePlayerHelperPrologue,
+        sizeof(kResolvePlayerHelperPrologue));
+
     if (!uuidMatches) {
         diagWrite(@"LC_UUID differs; exact hook-site instruction signatures match, using validated RVA fallback");
     }
 
     uintptr_t imageBase = (uintptr_t)header;
-    gOriginalOnLoginReply = installArm64InlineHook(
-        (void *)(imageBase + kLoginHandlerOnLoginReplyRVA), (void *)diagOnLoginReply,
-        "LoginHandler::onLoginReply");
-    gOriginalInitKeyString = installArm64InlineHook(
-        (void *)(imageBase + kEncryptionFilterInitKeyStringRVA), (void *)diagInitKeyString,
-        "EncryptionFilter::initKey(string)");
-    gOriginalInitKeyRaw = installArm64InlineHook(
-        (void *)(imageBase + kEncryptionFilterInitKeyRawRVA), (void *)diagInitKeyRaw,
-        "EncryptionFilter::initKey(raw)");
-    gOriginalPublicKeySetKey = installArm64InlineHook(
-        (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
-        "PublicKeyCipher::setKey");
+    if (loginReplyMatches) {
+        gOriginalOnLoginReply = installArm64InlineHook(
+            (void *)(imageBase + kLoginHandlerOnLoginReplyRVA), (void *)diagOnLoginReply,
+            "LoginHandler::onLoginReply");
+    }
+    if (publicKeySetMatches) {
+        gOriginalPublicKeySetKey = installArm64InlineHook(
+            (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
+            "PublicKeyCipher::setKey");
+    }
     if (pythonCreateMatches) {
         gOriginalPythonDataTypeCreateFromStream = installArm64InlineHook(
             (void *)(imageBase + kPythonDataTypeCreateFromStreamRVA),
             (void *)diagPythonCreateFromStream,
             "PythonDataType::createFromStream");
-    } else {
-        diagWrite(@"PythonDataType::createFromStream hook skipped: instruction signature mismatch");
     }
     if (dataDispatchMatches) {
         gOriginalDataDescriptionCreateFromStreamThunk = installArm64InlineHook(
             (void *)(imageBase + kDataDescriptionCreateFromStreamThunkRVA),
             (void *)diagDataDescriptionCreateFromStreamThunk,
             "DataDescription::DataType createFromStream dispatch");
-    } else {
-        diagWrite(@"DataDescription dispatch hook skipped: instruction signature mismatch");
     }
-    return gOriginalOnLoginReply || gOriginalInitKeyString || gOriginalInitKeyRaw ||
-        gOriginalPublicKeySetKey || gOriginalPythonDataTypeCreateFromStream ||
-        gOriginalDataDescriptionCreateFromStreamThunk;
+    if (resolvePlayerMatches) {
+        gOriginalResolvePlayerHelper = installArm64InlineHook(
+            (void *)(imageBase + kResolvePlayerHelperRVA),
+            (void *)diagResolvePlayerHelperThunk,
+            "DIAG_007 resolvePlayerHelper");
+    } else {
+        diagWrite(@"DIAG_007 resolvePlayerHelper hook skipped: instruction signature mismatch");
+    }
+
+    uint8_t setPlayerBytes[16] = {0};
+    safeReadMemory(imageBase + kSetPlayerRVA, setPlayerBytes, sizeof(setPlayerBytes));
+    if (isPcIndependentPrologue(header, kSetPlayerRVA)) {
+        gOriginalSetPlayer = installArm64InlineHook(
+            (void *)(imageBase + kSetPlayerRVA),
+            (void *)diagSetPlayerThunk,
+            "DIAG_007 Player::setPlayer");
+    } else {
+        diagWrite([NSString stringWithFormat:
+            @"DIAG_007 Player::setPlayer hook skipped (PC-relative prologue=%@)",
+            hexBytes(setPlayerBytes, sizeof(setPlayerBytes))]);
+    }
+
+    return gOriginalOnLoginReply || gOriginalPublicKeySetKey ||
+        gOriginalPythonDataTypeCreateFromStream ||
+        gOriginalDataDescriptionCreateFromStreamThunk ||
+        gOriginalResolvePlayerHelper || gOriginalSetPlayer;
 }
 
 __attribute__((constructor))
@@ -918,3 +1062,5 @@ static void initialize_debug_hook(void) {
         installBinaryHooks();
     }
 }
+EOF
+./build.sh && strings debug_hook.dylib | grep -E "DIAG_007|MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDL"
