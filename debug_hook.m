@@ -1,4 +1,3 @@
-cd /var/mobile/Ros_debug_hook2 && cat << 'EOF' > debug_hook.m
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -1062,5 +1061,3 @@ static void initialize_debug_hook(void) {
         installBinaryHooks();
     }
 }
-EOF
-./build.sh && strings debug_hook.dylib | grep -E "DIAG_007|MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDL"
